@@ -1,114 +1,148 @@
-# autoresearch
+# autoresearch — Well Total Net Pay Equation Discovery
 
-This is an experiment to have the LLM do its own research.
+This is an autonomous research loop run by **Antigravity** to discover the best set of grouped mathematical equations predicting **Total Net Pay (`total_pay_m`, in meters)** for not-yet-drilled wells from pre-drill geological and engineering attributes in `well_attributes.db`.
+
+---
 
 ## Setup
 
-To set up a new experiment, work with the user to:
+To start a new research run, work with the user (or follow their kick-off prompt) to:
 
-1. **Agree on a run tag**: propose a tag based on today's date (e.g. `mar5`). The branch `autoresearch/<tag>` must not already exist — this is a fresh run.
-2. **Create the branch**: `git checkout -b autoresearch/<tag>` from current master.
-3. **Read the in-scope files**: The repo is small. Read these files for full context:
-   - `README.md` — repository context.
-   - `prepare.py` — fixed constants, data prep, tokenizer, dataloader, evaluation. Do not modify.
-   - `train.py` — the file you modify. Model architecture, optimizer, training loop.
-4. **Verify data exists**: Check that `~/.cache/autoresearch/` contains data shards and a tokenizer. If not, tell the human to run `uv run prepare.py`.
-5. **Initialize results.tsv**: Create `results.tsv` with just the header row. The baseline will be recorded after the first run.
-6. **Confirm and go**: Confirm setup looks good.
+1. **Agree on a run tag**: propose a short tag based on today's date (e.g. `dec11`). The branch `autoresearch/<tag>` must not already exist — this is a fresh run.
+2. **Create the branch**: `git checkout -b autoresearch/<tag>` from the current branch.
+3. **Read the in-scope files**:
+   - `prepare.py` — **read-only**. Fixed constants, stratified 80/20 train/val split, SQL helpers, `EquationRule` interface, and ground-truth evaluation harness (`evaluate_rules`).
+   - `train.py` — **the only file you modify**. Queries `v_train_wells` and returns an ordered list of `EquationRule` objects.
+4. **Verify the database & splits exist**: confirm `well_attributes.db` exists and contains `v_train_wells` / `v_val_wells`. If not, run:
+   ```bash
+   python3 build_database.py && python3 prepare.py
+   ```
+5. **Initialize `results.tsv`**: create `results.tsv` (untracked by git) with just the header row:
+   ```
+   commit	val_score	val_sae	val_mae	num_eq	status	description
+   ```
+6. **Run the baseline**: execute `python3 train.py > run.log 2>&1` as-is to record the baseline score before making any edits.
 
-Once you get confirmation, kick off the experimentation.
+---
 
-## Experimentation
-
-Each experiment runs on a single GPU. The training script runs for a **fixed time budget of 5 minutes** (wall clock training time, excluding startup/compilation). You launch it simply as: `uv run train.py`.
+## Rules & Constraints
 
 **What you CAN do:**
-- Modify `train.py` — this is the only file you edit. Everything is fair game: model architecture, optimizer, hyperparameters, training loop, batch size, model size, etc.
+- Edit `train.py` freely — change the SQL discovery queries, how wells are grouped (`where_sql`), the number of equations (`1` to `50`), the mathematical form of each equation (`predict_sql` or `predict_fn`), and any pure-Python fitting/optimization logic (e.g., L1/LAD regression, coordinate descent, IRLS, greedy tree/rule partitioning, pruning, merging) that fits parameters on `v_train_wells`.
+- Run ad-hoc read-only SQL queries against `v_train_wells` and `column_metadata` during your own analysis to inspect distributions, correlations, residuals, and group error breakdowns.
 
 **What you CANNOT do:**
-- Modify `prepare.py`. It is read-only. It contains the fixed evaluation, data loading, tokenizer, and training constants (time budget, sequence length, etc).
-- Install new packages or add dependencies. You can only use what's already in `pyproject.toml`.
-- Modify the evaluation harness. The `evaluate_bpb` function in `prepare.py` is the ground truth metric.
+- **Never modify `prepare.py` or `build_database.py`**. They are read-only ground truth.
+- **Never peek at validation data**. Do NOT query `v_val_wells`, `well_splits`, `v_wells_modeling`, or raw `wells` to inspect validation targets or tune parameters on validation wells. All exploration and fitting must use `v_train_wells` exclusively. Only `evaluate_rules()` in `prepare.py` touches `v_val_wells`.
+- **Never install new packages**. Use Python standard library + SQLite (`SQRT`, `POW`, `LN`, `EXP`, `LOG10`, `ABS`, `COALESCE`, `CASE`, etc. are natively supported in SQLite).
+- **Never exceed `MAX_EQUATIONS = 50`** (hard cap enforced by `prepare.py`).
 
-**The goal is simple: get the lowest val_bpb.** Since the time budget is fixed, you don't need to worry about training time — it's always 5 minutes. Everything is fair game: change the architecture, the optimizer, the hyperparameters, the batch size, the model size. The only constraint is that the code runs without crashing and finishes within the time budget.
+---
 
-**VRAM** is a soft constraint. Some increase is acceptable for meaningful val_bpb gains, but it should not blow up dramatically.
+## Objective & Evaluation
 
-**Simplicity criterion**: All else being equal, simpler is better. A small improvement that adds ugly complexity is not worth it. Conversely, removing something and getting equal or better results is a great outcome — that's a simplification win. When evaluating whether to keep a change, weigh the complexity cost against the improvement magnitude. A 0.001 val_bpb improvement that adds 20 lines of hacky code? Probably not worth it. A 0.001 val_bpb improvement from deleting code? Definitely keep. An improvement of ~0 but much simpler code? Keep.
+Each experiment runs on CPU via:
 
-**The first run**: Your very first run should always be to establish the baseline, so you will run the training script as is.
+```bash
+python3 train.py > run.log 2>&1
+```
 
-## Output format
+- **Time budget**: **5 minutes max** (`TIME_BUDGET = 300` seconds) per experiment. Most runs will finish in milliseconds to a few seconds; if any run exceeds 5 minutes, kill it, log `crash` (timeout), and revert.
+- **Primary metric to MINIMIZE**: `val_score`
+  $$\text{val\_score} = \text{val\_sae} \times \bigl(1 + 0.002 \times (\text{num\_equations} - 1)\bigr)$$
+  where $\text{val\_sae} = \sum_{i \in \text{val}} |\hat{y}_i - y_i|$ (Sum of Absolute Errors in meters).
+- **Parsimony bias**: Each extra equation beyond 1 adds a `+0.2%` penalty to `val_sae` (e.g. 5 equations = `1.008x`, 10 equations = `1.018x`, 20 equations = `1.038x`, 50 equations = `1.098x`). Fewer, stronger, more generalizable equations are rewarded.
+- **Prefer transparent SQL equations (`predict_sql`)**: Express equations as clean SQL mathematical expressions over `FEATURE_COLUMNS` whenever possible so geologists can directly read, audit, and apply each equation to a not-yet-drilled well.
+- **Per-equation 1:1 diagnostic plots**: Keep `save_equation_plots(result)` in `train.py` so every proposed equation automatically outputs a 1:1 scatter plot (`Predicted Total Net Pay (m)` on Y vs `Actual Total Net Pay (m)` on X, with the dashed `y = x` line and train/val color coding) in `plots/<idx>_<name>.svg` plus the combined gallery `plots/index.html`.
+- **Simplicity criterion**: All else being equal, simpler is better. A tiny `val_score` gain from brittle over-parameterized rules is not worth keeping; simplifying equations or reducing `num_equations` for equal or better `val_score` is always a win.
 
-Once the script finishes it prints a summary like this:
+---
+
+## Output Format
+
+`train.py` prints a per-equation breakdown followed by a standardized summary block:
 
 ```
 ---
-val_bpb:          0.997900
-training_seconds: 300.1
-total_seconds:    325.9
-peak_vram_mb:     45060.2
-mfu_percent:      39.80
-total_tokens_M:   499.6
-num_steps:        953
-num_params_M:     50.3
-depth:            8
+val_score:        24886.7361
+val_sae:          24886.7361
+val_mae:          20.5167
+val_r2:           -0.056387
+train_sae:        101443.2100
+train_mae:        20.8688
+total_sae:        126329.9461
+num_equations:    1
+active_equations: 1
+penalty_mult:     1.0000
+n_train:          4861
+n_val:            1213
+elapsed_seconds:  0.01
 ```
 
-Note that the script is configured to always stop after 5 minutes, so depending on the computing platform of this computer the numbers might look different. You can extract the key metric from the log file:
+Extract key metrics from `run.log` with:
 
-```
-grep "^val_bpb:" run.log
-```
-
-## Logging results
-
-When an experiment is done, log it to `results.tsv` (tab-separated, NOT comma-separated — commas break in descriptions).
-
-The TSV has a header row and 5 columns:
-
-```
-commit	val_bpb	memory_gb	status	description
+```bash
+grep "^val_score:\|^val_sae:\|^val_mae:\|^num_equations:\|^elapsed_seconds:" run.log
 ```
 
-1. git commit hash (short, 7 chars)
-2. val_bpb achieved (e.g. 1.234567) — use 0.000000 for crashes
-3. peak memory in GB, round to .1f (e.g. 12.3 — divide peak_vram_mb by 1024) — use 0.0 for crashes
-4. status: `keep`, `discard`, or `crash`
-5. short text description of what this experiment tried
+---
 
-Example:
+## Logging Results
+
+Record every experiment in `results.tsv` (tab-separated; do NOT use commas in descriptions and do NOT commit `results.tsv`):
 
 ```
-commit	val_bpb	memory_gb	status	description
-a1b2c3d	0.997900	44.0	keep	baseline
-b2c3d4e	0.993200	44.2	keep	increase LR to 0.04
-c3d4e5f	1.005000	44.0	discard	switch to GeLU activation
-d4e5f6g	0.000000	0.0	crash	double model width (OOM)
+commit	val_score	val_sae	val_mae	num_eq	status	description
+a1b2c3d	24886.7361	24886.7361	20.5167	1	keep	baseline: global training median
+b2c3d4e	21840.1200	21666.7857	17.8621	5	keep	5 fairway-tier groups with linear phase + width equations
+c3d4e5f	21910.5000	21523.0845	17.7437	10	discard	split into 10 groups (penalty outweighed SAE gain)
+d4e5f6g	0.0000	0.0000	0.0000	0	crash	SQL syntax error in where_sql
 ```
 
-## The experiment loop
+Columns:
+1. `commit` — short 7-char git hash
+2. `val_score` — penalized validation SAE (`0.0000` on crash)
+3. `val_sae` — raw validation SAE in meters (`0.0000` on crash)
+4. `val_mae` — validation MAE in meters/well (`0.0000` on crash)
+5. `num_eq` — `num_equations` (`0` on crash)
+6. `status` — `keep`, `discard`, or `crash`
+7. `description` — concise summary of the hypothesis tested
 
-The experiment runs on a dedicated branch (e.g. `autoresearch/mar5` or `autoresearch/mar5-gpu0`).
+---
 
-LOOP FOREVER:
+## Research Ideas & Strategy
 
-1. Look at the git state: the current branch/commit we're on
-2. Tune `train.py` with an experimental idea by directly hacking the code.
-3. git commit
-4. Run the experiment: `uv run train.py > run.log 2>&1` (redirect everything — do NOT use tee or let output flood your context)
-5. Read out the results: `grep "^val_bpb:\|^peak_vram_mb:" run.log`
-6. If the grep output is empty, the run crashed. Run `tail -n 50 run.log` to read the Python stack trace and attempt a fix. If you can't get things to work after more than a few attempts, give up.
-7. Record the results in the tsv (NOTE: do not commit the results.tsv file, leave it untracked by git)
-8. If val_bpb improved (lower), you "advance" the branch, keeping the git commit
-9. If val_bpb is equal or worse, you git reset back to where you started
+Use SQL on `v_train_wells` to guide every hypothesis rather than guessing blindly:
+- **Inspect high-error groups**: The per-equation table in `run.log` shows `tr_MAE`, `va_MAE`, and `va_SAE` for every rule. Focus splits and better equations on groups contributing the largest `va_SAE` (and watch for `tr_MAE << va_MAE` overfitting!).
+- **Optimize for L1 (MAE/SAE), not just L2 (MSE)**: Because the metric is absolute error, medians outperform means for constants, and L1/LAD regression (via IRLS or coordinate descent in pure Python) outperforms ordinary least squares for equation coefficients.
+- **Exploit all pre-drill attributes**:
+  - High-signal categoricals: `geological_fairway`, `platform`, `trap_type`, `structural_trend`, `key_horizon`, `well_type`, `infill_type`, `position`, `ob_ob1`, `well_design`, `contact`, `fault_dipping`.
+  - Numeric/ordinal features: `phase`, `fault_block_width_mid_m`, `well_spacing_mid_m`, `formation_dip_ord`, `is_optimized`.
+  - Nonlinear & interaction terms in SQL: `LN(1 + phase)`, `SQRT(fault_block_width_mid_m)`, ratios (`fault_block_width_mid_m / well_spacing_mid_m`), `CASE` indicators for key categoricals inside a shared equation (often much better than creating separate equations and paying the per-equation penalty!).
+- **Regularize & prune**: Avoid tiny groups (`n_tr < 30`) that overfit validation. Periodically try merging similar groups or folding a split into an in-equation indicator term to reduce `num_equations` while keeping or lowering `val_sae`.
 
-The idea is that you are a completely autonomous researcher trying things out. If they work, keep. If they don't, discard. And you're advancing the branch so that you can iterate. If you feel like you're getting stuck in some way, you can rewind but you should probably do this very very sparingly (if ever).
+---
 
-**Timeout**: Each experiment should take ~5 minutes total (+ a few seconds for startup and eval overhead). If a run exceeds 10 minutes, kill it and treat it as a failure (discard and revert).
+## The Experiment Loop
 
-**Crashes**: If a run crashes (OOM, or a bug, or etc.), use your judgment: If it's something dumb and easy to fix (e.g. a typo, a missing import), fix it and re-run. If the idea itself is fundamentally broken, just skip it, log "crash" as the status in the tsv, and move on.
+Run on your dedicated `autoresearch/<tag>` branch.
 
-**NEVER STOP**: Once the experiment loop has begun (after the initial setup), do NOT pause to ask the human if you should continue. Do NOT ask "should I keep going?" or "is this a good stopping point?". The human might be asleep, or gone from a computer and expects you to continue working *indefinitely* until you are manually stopped. You are autonomous. If you run out of ideas, think harder — read papers referenced in the code, re-read the in-scope files for new angles, try combining previous near-misses, try more radical architectural changes. The loop runs until the human interrupts you, period.
-
-As an example use case, a user might leave you running while they sleep. If each experiment takes you ~5 minutes then you can run approx 12/hour, for a total of about 100 over the duration of the average human sleep. The user then wakes up to experimental results, all completed by you while they slept!
+LOOP:
+1. Inspect current state (`git status`, `results.tsv`, and the per-equation breakdown from the latest `run.log`).
+2. Form a clear hypothesis (e.g., query `v_train_wells` to find the highest-leverage grouping or equation term).
+3. Edit `train.py` to implement the hypothesis.
+4. `git add train.py && git commit -m "<short description>"`
+5. Run the experiment (5-minute timeout):
+   ```bash
+   python3 train.py > run.log 2>&1
+   ```
+6. Read metrics:
+   ```bash
+   grep "^val_score:\|^val_sae:\|^val_mae:\|^num_equations:\|^elapsed_seconds:" run.log
+   ```
+7. If grep is empty, the run crashed: inspect `tail -n 40 run.log`. If it's a trivial syntax/SQL bug, fix and re-run; if fundamentally broken, log `crash` to `results.tsv` and `git reset --hard HEAD~1`.
+8. Log the result to `results.tsv`.
+9. **Keep or discard**:
+   - If `val_score` **strictly improved** (lower) — or tied with fewer equations / simpler code — **keep** the commit and advance the branch.
+   - If `val_score` is **equal or worse** — **discard** and revert with `git reset --hard HEAD~1`.
+10. Repeat continuously until interrupted by the user (or until a user-specified time/iteration cap is reached). Do not pause to ask "should I continue?" during an active autonomous run.

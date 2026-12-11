@@ -1,92 +1,60 @@
-# autoresearch
+# autoresearch — Well Total Net Pay Equation Discovery
 
-![teaser](progress.png)
+An autonomous AI research workflow (inspired by Karpathy's `autoresearch`, adapted for **Antigravity** on CPU + SQLite) to discover a compact, human-interpretable set of grouped mathematical equations that predict **Total Net Pay (`total_pay_m`, in meters)** for not-yet-drilled wells from pre-drill geological and engineering attributes.
 
-*One day, frontier AI research used to be done by meat computers in between eating, sleeping, having other fun, and synchronizing once in a while using sound wave interconnect in the ritual of "group meeting". That era is long gone. Research is now entirely the domain of autonomous swarms of AI agents running across compute cluster megastructures in the skies. The agents claim that we are now in the 10,205th generation of the code base, in any case no one could tell if that's right or wrong as the "code" is now a self-modifying binary that has grown beyond human comprehension. This repo is the story of how it all began. -@karpathy, March 2026*.
+## Overview
 
-The idea: give an AI agent a small but real LLM training setup and let it experiment autonomously overnight. It modifies the code, trains for 5 minutes, checks if the result improved, keeps or discards, and repeats. You wake up in the morning to a log of experiments and (hopefully) a better model. The training code here is a simplified single-GPU implementation of [nanochat](https://github.com/karpathy/nanochat). The core idea is that you're not touching any of the Python files like you normally would as a researcher. Instead, you are programming the `program.md` Markdown files that provide context to the AI agents and set up your autonomous research org. The default `program.md` in this repo is intentionally kept as a bare bones baseline, though it's obvious how one would iterate on it over time to find the "research org code" that achieves the fastest research progress, how you'd add more agents to the mix, etc. A bit more context on this project is here in this [tweet](https://x.com/karpathy/status/2029701092347630069) and [this tweet](https://x.com/karpathy/status/2031135152349524125).
+Conventionally, geologists use heuristics to select promising attribute combinations and estimate net pay thickness before drilling. This project turns that into an automated, SQL-backed research loop:
 
-## How it works
+1. **Database ([build_database.py](build_database.py))** — Loads the master well attributes CSV (`6,205` wells; `6,074` with non-null `total_pay_m`) into a clean, indexed SQLite database (`well_attributes.db`) with derived numeric bounds/midpoints for interval attributes (`fault_block_width`, `well_spacing`) and ordinal encodings (`formation_dip_ord`, `is_optimized`).
+2. **Read-Only Evaluation Harness ([prepare.py](prepare.py))** — Materializes a fixed, deterministic **80/20 stratified train/validation split** (`v_train_wells`: `4,861` wells, `v_val_wells`: `1,213` wells) inside `well_attributes.db`, provides fast read-only SQL helpers, and evaluates ordered SQL-routed `EquationRule` lists with structural leakage protection.
+3. **Agent-Editable Modeling Script ([train.py](train.py))** — The single file Antigravity edits on each iteration to query `v_train_wells`, choose how wells are grouped (`where_sql`), choose how many equations to use (`1` to `50`), and fit mathematical equations (`predict_sql` or `predict_fn`).
+4. **Autonomous Research Protocol ([program.md](program.md))** — Instructions for Antigravity to iterate on `train.py` in a git-tracked keep/discard loop (`results.tsv`), capped at 5 minutes per experiment.
 
-The repo is deliberately kept small and only really has three files that matter:
+## Project Files
 
-- **`prepare.py`** — fixed constants, one-time data prep (downloads training data, trains a BPE tokenizer), and runtime utilities (dataloader, evaluation). Not modified.
-- **`train.py`** — the single file the agent edits. Contains the full GPT model, optimizer (Muon + AdamW), and training loop. Everything is fair game: architecture, hyperparameters, optimizer, batch size, etc. **This file is edited and iterated on by the agent**.
-- **`program.md`** — baseline instructions for one agent. Point your agent here and let it go. **This file is edited and iterated on by the human**.
+| File | Role | Editable during autoresearch? |
+| --- | --- | --- |
+| `Well Attributes Analogy Database_Master(Sheet1).csv` | Raw master well dataset | No |
+| `build_database.py` | Builds `well_attributes.db` from CSV | No |
+| `well_attributes.db` | SQLite database (`wells`, `well_numeric_features`, `column_metadata`, `well_splits`, views) | Generated |
+| `prepare.py` | Fixed train/val split, SQL query helpers, `EquationRule`, `evaluate_rules()` | **No (read-only)** |
+| `train.py` | Discovery queries, grouping rules, and fitted equations | **Yes** |
+| `program.md` | Autonomous agent loop instructions & research guidelines | Human-edited |
+| `results.tsv` | Untracked experiment log (`commit`, `val_score`, `val_sae`, `val_mae`, `num_eq`, `status`, `description`) | Auto-logged |
+| `plots/` | Auto-generated 1:1 scatter plots (`Predicted (m)` on Y vs `Actual (m)` on X) for every proposed equation (`plots/<idx>_<name>.svg` + `plots/index.html`) | Auto-generated |
 
-By design, training runs for a **fixed 5-minute time budget** (wall clock, excluding startup/compilation), regardless of the details of your compute. The metric is **val_bpb** (validation bits per byte) — lower is better, and vocab-size-independent so architectural changes are fairly compared.
+## Objective & Evaluation Metric
 
-If you are new to neural networks, this ["Dummy's Guide"](https://x.com/hooeem/status/2030720614752039185) looks pretty good for a lot more context.
+Each experiment outputs an ordered list of `1..50` `EquationRule(name, where_sql, predict_sql | predict_fn)` objects evaluated via first-match SQL `CASE WHEN` routing over pre-drill `FEATURE_COLUMNS` (strictly excluding `total_pay_m`, `well_name`, `well_number`, and `id`).
 
-## Quick start
+- **Validation Sum of Absolute Errors (`val_sae`)**:
+  $$\text{val\_sae} = \sum_{i \in \text{val}} \bigl|\hat{y}_i - y_i\bigr| \quad (\text{meters})$$
+- **Primary Metric to Minimize (`val_score`)**:
+  $$\text{val\_score} = \text{val\_sae} \times \bigl(1 + 0.002 \times (\text{num\_equations} - 1)\bigr)$$
+  This adds a `+0.2%` parsimony penalty per extra equation beyond 1 (with a hard cap of `MAX_EQUATIONS = 50`), biasing discovery toward fewer, stronger, generalizable equations.
 
-**Requirements:** A single NVIDIA GPU (tested on H100), Python 3.10+, [uv](https://docs.astral.sh/uv/).
+### Baseline
+The minimal 1-equation global training median baseline (`32.3088 m`) in `train.py` achieves:
+- `val_score`: `24,886.74 m` (`val_sae`: `24,886.74 m`, `val_mae`: `20.52 m/well`, `total_sae`: `126,329.95 m`)
+
+## Quickstart
+
+Requires **Python 3.10+** (pure standard library + SQLite — no external packages or GPU needed).
 
 ```bash
+# 1. Build the SQLite database from the master CSV
+python3 build_database.py
 
-# 1. Install uv project manager (if you don't already have it)
-curl -LsSf https://astral.sh/uv/install.sh | sh
+# 2. Materialize the fixed 80/20 stratified train/val split views
+python3 prepare.py
 
-# 2. Install dependencies
-uv sync
-
-# 3. Download data and train tokenizer (one-time, ~2 min)
-uv run prepare.py
-
-# 4. Manually run a single training experiment (~5 min)
-uv run train.py
+# 3. Run the baseline experiment
+python3 train.py
 ```
 
-If the above commands all work ok, your setup is working and you can go into autonomous research mode.
+## Running Autoresearch with Antigravity
 
-## Running the agent
+Point Antigravity at `program.md` to start an autonomous research run, for example:
 
-Simply spin up your Claude/Codex or whatever you want in this repo (and disable all permissions), then you can prompt something like:
-
-```
-Hi have a look at program.md and let's kick off a new experiment! let's do the setup first.
-```
-
-The `program.md` file is essentially a super lightweight "skill".
-
-## Project structure
-
-```
-prepare.py      — constants, data prep + runtime utilities (do not modify)
-train.py        — model, optimizer, training loop (agent modifies this)
-program.md      — agent instructions
-pyproject.toml  — dependencies
-```
-
-## Design choices
-
-- **Single file to modify.** The agent only touches `train.py`. This keeps the scope manageable and diffs reviewable.
-- **Fixed time budget.** Training always runs for exactly 5 minutes, regardless of your specific platform. This means you can expect approx 12 experiments/hour and approx 100 experiments while you sleep. There are two upsides of this design decision. First, this makes experiments directly comparable regardless of what the agent changes (model size, batch size, architecture, etc). Second, this means that autoresearch will find the most optimal model for your platform in that time budget. The downside is that your runs (and results) become not comparable to other people running on other compute platforms.
-- **Self-contained.** No external dependencies beyond PyTorch and a few small packages. No distributed training, no complex configs. One GPU, one file, one metric.
-
-## Platform support
-
-This code currently requires that you have a single NVIDIA GPU. In principle it is quite possible to support CPU, MPS and other platforms but this would also bloat the code. I'm not 100% sure that I want to take this on personally right now. People can reference (or have their agents reference) the full/parent nanochat repository that has wider platform support and shows the various solutions (e.g. a Flash Attention 3 kernels fallback implementation, generic device support, autodetection, etc.), feel free to create forks or discussions for other platforms and I'm happy to link to them here in the README in some new notable forks section or etc.
-
-Seeing as there seems to be a lot of interest in tinkering with autoresearch on much smaller compute platforms than an H100, a few extra words. If you're going to try running autoresearch on smaller computers (Macbooks etc.), I'd recommend one of the forks below. On top of this, here are some recommendations for how to tune the defaults for much smaller models for aspiring forks:
-
-1. To get half-decent results I'd use a dataset with a lot less entropy, e.g. this [TinyStories dataset](https://huggingface.co/datasets/karpathy/tinystories-gpt4-clean). These are GPT-4 generated short stories. Because the data is a lot narrower in scope, you will see reasonable results with a lot smaller models (if you try to sample from them after training).
-2. You might experiment with decreasing `vocab_size`, e.g. from 8192 down to 4096, 2048, 1024, or even - simply byte-level tokenizer with 256 possibly bytes after utf-8 encoding.
-3. In `prepare.py`, you'll want to lower `MAX_SEQ_LEN` a lot, depending on the computer even down to 256 etc. As you lower `MAX_SEQ_LEN`, you may want to experiment with increasing `DEVICE_BATCH_SIZE` in `train.py` slightly to compensate. The number of tokens per fwd/bwd pass is the product of these two.
-4. Also in `prepare.py`, you'll want to decrease `EVAL_TOKENS` so that your validation loss is evaluated on a lot less data.
-5. In `train.py`, the primary single knob that controls model complexity is the `DEPTH` (default 8, here). A lot of variables are just functions of this, so e.g. lower it down to e.g. 4.
-6. You'll want to most likely use `WINDOW_PATTERN` of just "L", because "SSSL" uses alternating banded attention pattern that may be very inefficient for you. Try it.
-7. You'll want to lower `TOTAL_BATCH_SIZE` a lot, but keep it powers of 2, e.g. down to `2**14` (~16K) or so even, hard to tell.
-
-I think these would be the reasonable hyperparameters to play with. Ask your favorite coding agent for help and copy paste them this guide, as well as the full source code.
-
-## Notable forks
-
-- [miolini/autoresearch-macos](https://github.com/miolini/autoresearch-macos) (MacOS)
-- [trevin-creator/autoresearch-mlx](https://github.com/trevin-creator/autoresearch-mlx) (MacOS)
-- [jsegov/autoresearch-win-rtx](https://github.com/jsegov/autoresearch-win-rtx) (Windows)
-- [andyluo7/autoresearch](https://github.com/andyluo7/autoresearch) (AMD)
-
-## License
-
-MIT
+> Follow `program.md` to start a new autoresearch run with tag `dec11`.
